@@ -5,12 +5,16 @@ use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::source_order::{
     SourceOrderVisitor, TraversalSignal, walk_body, walk_node,
 };
-use ruff_python_ast::{AnyNodeRef, Stmt};
+use ruff_python_ast::{AnyNodeRef, ExprCall, Stmt};
 use ruff_python_trivia::{CommentLinePosition, is_python_whitespace};
 use ruff_source_file::{LineRanges, UniversalNewlines};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::Db;
+
+const PARENTHESES: (TokenKind, TokenKind) = (TokenKind::Lpar, TokenKind::Rpar);
+const BRACKETS: (TokenKind, TokenKind) = (TokenKind::Lsqb, TokenKind::Rsqb);
+const BRACES: (TokenKind, TokenKind) = (TokenKind::Lbrace, TokenKind::Rbrace);
 
 /// The kind of a folding range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,11 +60,12 @@ pub fn folding_ranges(
     let parsed = parsed_module(db, file).load(db);
     let source = source_text(db, file);
 
+    let tokens = parsed.tokens();
     let mut visitor = FoldingRangeVisitor {
         source: source.as_str(),
         ranges: vec![],
         active_block_fold_start_lines: vec![],
-        tokens: parsed.tokens(),
+        tokens,
         range_filter,
     };
     walk_node(&mut visitor, AnyNodeRef::from(parsed.syntax()));
@@ -142,7 +147,7 @@ impl<'a> FoldingRangeVisitor<'a> {
     }
 
     /// Adds a folding range for an expression.
-    fn add_expression_range(&mut self, range: TextRange) {
+    fn add_expression_range(&mut self, range: TextRange) -> bool {
         // Block folds preserve statement headers, so they take precedence over expression folds
         // when both would render a folding trigger on the same line.
         let line_start = self.source.line_start(range.start());
@@ -151,10 +156,40 @@ impl<'a> FoldingRangeVisitor<'a> {
             .iter()
             .any(|block_fold| block_fold.line_start == line_start)
         {
+            return false;
+        }
+
+        self.add_range(range)
+    }
+
+    /// Add a folding range for an expression that excludes enclosing delimiters like parentheses
+    /// or square braces.
+    fn add_delimited_expression_range(
+        &mut self,
+        range: TextRange,
+        delimiters: (TokenKind, TokenKind),
+    ) -> bool {
+        if !self.is_multiline(range) {
+            return false;
+        }
+
+        let Some(range) = self.delimited_range(range, delimiters) else {
+            return false;
+        };
+
+        self.add_expression_range(range)
+    }
+
+    fn add_call_expression_ranges(&mut self, call: &'a ExprCall, node: AnyNodeRef<'a>) {
+        if !self.is_multiline(node.range()) {
             return;
         }
 
-        self.add_range(range);
+        let arguments_range = call.arguments.range();
+        let callable_range = TextRange::new(node.start(), arguments_range.start());
+
+        self.add_delimited_expression_range(callable_range, PARENTHESES);
+        self.add_delimited_expression_range(arguments_range, PARENTHESES);
     }
 
     fn is_multiline(&self, range: TextRange) -> bool {
@@ -443,6 +478,47 @@ impl<'a> FoldingRangeVisitor<'a> {
         Some(TextRange::new(block_fold_start, last_block_statement.end()))
     }
 
+    /// Returns the range inside a delimiter pair that encloses the given range.
+    fn delimited_range(
+        &self,
+        range: TextRange,
+        (opening, closing): (TokenKind, TokenKind),
+    ) -> Option<TextRange> {
+        let mut tokens = self
+            .tokens
+            .in_range(range)
+            .iter()
+            .filter(|token| !token.kind().is_trivia());
+
+        let opening_token = tokens.next()?;
+        if opening_token.kind() != opening {
+            return None;
+        }
+
+        let mut nesting = 1u32;
+        let mut closing_token = None;
+        for token in tokens.by_ref() {
+            match token.kind() {
+                kind if kind == opening => nesting += 1,
+                kind if kind == closing => {
+                    nesting -= 1;
+                    if nesting == 0 {
+                        closing_token = Some(token);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let closing_token = closing_token?;
+        if tokens.next().is_some() {
+            return None;
+        }
+
+        Some(TextRange::new(opening_token.end(), closing_token.start()))
+    }
+
     /// Searches for a given keyword and, if present, adds folds for the block it defines.
     fn add_block_ranges_after_keyword<T: Ranged>(
         &mut self,
@@ -582,55 +658,67 @@ impl<'a> SourceOrderVisitor<'a> for FoldingRangeVisitor<'a> {
             }
 
             // Multiline expressions
-            AnyNodeRef::ExprList(list) => {
-                self.add_expression_range(list.range());
+            AnyNodeRef::ExprList(_) | AnyNodeRef::ExprListComp(_) | AnyNodeRef::TypeParams(_) => {
+                self.add_delimited_expression_range(node.range(), BRACKETS);
             }
             AnyNodeRef::ExprTuple(tuple)
                 // Only fold parenthesized tuples.
                 if tuple.parenthesized => {
-                    self.add_expression_range(tuple.range());
+                    self.add_delimited_expression_range(node.range(), PARENTHESES);
                 }
-            AnyNodeRef::ExprDict(dict) => {
-                self.add_expression_range(dict.range());
-            }
-            AnyNodeRef::ExprSet(set) => {
-                self.add_expression_range(set.range());
-            }
-            AnyNodeRef::ExprListComp(listcomp) => {
-                self.add_expression_range(listcomp.range());
-            }
-            AnyNodeRef::ExprSetComp(setcomp) => {
-                self.add_expression_range(setcomp.range());
-            }
-            AnyNodeRef::ExprDictComp(dictcomp) => {
-                self.add_expression_range(dictcomp.range());
+            AnyNodeRef::ExprDict(_)
+            | AnyNodeRef::ExprSet(_)
+            | AnyNodeRef::ExprSetComp(_)
+            | AnyNodeRef::ExprDictComp(_) => {
+                self.add_delimited_expression_range(node.range(), BRACES);
             }
             AnyNodeRef::ExprGenerator(generator) => {
-                self.add_expression_range(generator.range());
+                if generator.parenthesized {
+                    self.add_delimited_expression_range(node.range(), PARENTHESES);
+                } else {
+                    self.add_expression_range(node.range());
+                }
+            }
+            AnyNodeRef::ExprAttribute(attribute) => {
+                if self.is_multiline(node.range())
+                    && let Some(dot) = self.find_token_start(
+                        TokenKind::Dot,
+                        TextRange::new(attribute.value.end(), node.end()),
+                    )
+                {
+                    // Add a folding range for the receiver of the attribute (if that expression is parenthesized).
+                    self.add_delimited_expression_range(
+                        TextRange::new(node.start(), dot),
+                        PARENTHESES,
+                    );
+                }
+            }
+            AnyNodeRef::ExprSubscript(subscript) => {
+                if self.is_multiline(node.range()) {
+                    let search_range = TextRange::new(subscript.value.end(), node.end());
+                    if let Some(opening) = self.find_token_start(TokenKind::Lsqb, search_range) {
+                        self.add_delimited_expression_range(
+                            TextRange::new(node.start(), opening),
+                            PARENTHESES,
+                        );
+
+                        let subscript_range = TextRange::new(opening, node.end());
+                        self.add_delimited_expression_range(subscript_range, BRACKETS);
+                    }
+                }
             }
 
-            // Function calls with arguments spanning multiple lines
+            // Function calls with foldable callables or arguments.
             AnyNodeRef::ExprCall(call) => {
-                self.add_expression_range(call.range());
+                self.add_call_expression_ranges(call, node);
             }
 
             // String and bytes literals
-            AnyNodeRef::ExprStringLiteral(string) => {
-                self.add_expression_range(string.range());
-            }
-            AnyNodeRef::ExprBytesLiteral(bytes) => {
-                self.add_expression_range(bytes.range());
-            }
-            AnyNodeRef::ExprFString(fstring) => {
-                self.add_expression_range(fstring.range());
-            }
-            AnyNodeRef::ExprTString(tstring) => {
-                self.add_expression_range(tstring.range());
-            }
-
-            // Type parameter lists
-            AnyNodeRef::TypeParams(params) => {
-                self.add_expression_range(params.range());
+            AnyNodeRef::ExprStringLiteral(_)
+            | AnyNodeRef::ExprBytesLiteral(_)
+            | AnyNodeRef::ExprFString(_)
+            | AnyNodeRef::ExprTString(_) => {
+                self.add_expression_range(node.range());
             }
 
             _ => {}
@@ -1854,6 +1942,7 @@ parenthesized_subscript_value = (
         7 | |     data
           | |_________^
           |
+
         ");
     }
 
